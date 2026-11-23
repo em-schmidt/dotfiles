@@ -2,7 +2,6 @@ cask_args appdir: '/Applications'
 
 brew 'age'                                  # used by sops
 brew 'awscli'
-brew 'azure-cli'
 brew 'borkdude/brew/babashka', trusted: true
 brew 'babashka/brew/bbin', trusted: true
 brew 'bzip2'
@@ -76,9 +75,6 @@ brew 'svn'
 brew 'tectonic'                             # rendering latex
 brew 'temporalio/brew/tcld', trusted: true  # temporal CLI
 brew 'terraform-ls'
-brew 'terraform'
-#brew 'tfenv'
-brew 'tflint'
 brew 'tmux'
 brew 'tree'
 brew 'tree-sitter'
