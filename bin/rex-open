@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# rex-open: open URLs/files on the Rex client machine (same as `rex open`).
+#
+# Exists because some tools need $BROWSER to be a single program name with no
+# arguments, so BROWSER='rex open' does not work. `rex open --help` says rex
+# ships its own rex-open, but as of rex 1.0.1 the bundle does not contain one.
+#
+# No fallback on purpose: if rex is missing or `rex open` fails, the error and
+# non-zero exit status go straight to the caller.
+
+# If Rex ever ships a real rex-open next to rex, defer to it.
+real="${REX_BIN_DIR:+$REX_BIN_DIR/rex-open}"
+if [[ -n "$real" && -x "$real" && ! "$real" -ef "${BASH_SOURCE[0]}" ]]; then
+  exec "$real" "$@"
+fi
+
+exec rex open "$@"
