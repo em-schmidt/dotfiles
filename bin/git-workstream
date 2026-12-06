@@ -8,8 +8,15 @@
 #   git-workstream root         print the main worktree's path
 #   git-workstream list         list the repository's worktrees
 #
-# Worktrees live in $WORKSTREAM_ROOT/<repo>/<name> (default ~/worktrees), on a
-# branch called NAME:
+# Where the worktree goes depends on where the repository is:
+#   - under ~/workspace/<context>/, it is
+#     ~/workspace/<context>/.worktrees/<repo>/<name>, so direnv still finds
+#     the context's .envrc from inside the worktree
+#   - anywhere else, it is ~/worktrees/<repo>/<name>
+# WORKSTREAM_WORKSPACE replaces ~/workspace. WORKSTREAM_ROOT, when set, wins
+# over both rules: the worktree is then $WORKSTREAM_ROOT/<repo>/<name>.
+#
+# The worktree is on a branch called NAME:
 #   - an existing local branch NAME is checked out as is
 #   - otherwise origin/NAME is tracked if it exists
 #   - otherwise NAME is created from origin's default branch, freshly fetched
@@ -50,6 +57,32 @@ is_worktree_of_this_repo() {
   [[ "$ours" == "$theirs" && "$(git -C "$1" rev-parse --show-toplevel)" -ef "$1" ]]
 }
 
+# The directory that holds the worktrees of the repository at $1.
+worktree_root() {
+  local main=$1 workspace rest context
+
+  if [[ -n "${WORKSTREAM_ROOT:-}" ]]; then
+    printf '%s\n' "$WORKSTREAM_ROOT"
+    return
+  fi
+
+  # git reports the main worktree with symlinks resolved, so resolve the
+  # workspace the same way before comparing.
+  workspace=${WORKSTREAM_WORKSPACE:-$HOME/workspace}
+  if [[ -d "$workspace" ]]; then
+    workspace=$(cd "$workspace" && pwd -P)
+    main=$(cd "$main" && pwd -P)
+    if [[ "$main" == "$workspace"/*/* ]]; then
+      rest=${main#"$workspace"/}
+      context=${rest%%/*}
+      printf '%s\n' "$workspace/$context/.worktrees"
+      return
+    fi
+  fi
+
+  printf '%s\n' "$HOME/worktrees"
+}
+
 cmd_add() {
   [[ $# -eq 1 ]] || usage
   local name=$1
@@ -63,7 +96,7 @@ cmd_add() {
   local main repo dest
   main=$(main_worktree)
   repo=$(basename "$main")
-  dest="${WORKSTREAM_ROOT:-$HOME/worktrees}/$repo/$name"
+  dest="$(worktree_root "$main")/$repo/$name"
 
   if [[ -e "$dest" ]]; then
     is_worktree_of_this_repo "$dest" ||
