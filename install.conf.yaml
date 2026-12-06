@@ -41,6 +41,10 @@
     ~/.ssh/rc:          ssh/rc
     ~/.ssh/config:      ssh/config
     ~/.local/bin/rex-open: bin/rex-open
+    ~/.local/bin/git-workstream: bin/git-workstream
+    ~/.config/rex/init.lua:
+      force: true
+      path: rex/init.lua
 
 - shell:
   -
