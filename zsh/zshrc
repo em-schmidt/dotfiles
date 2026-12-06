@@ -23,6 +23,7 @@ source ~/.dotfiles/zsh/editor.zsh
 source ~/.dotfiles/zsh/config.zsh
 source ~/.dotfiles/zsh/mise.zsh
 source ~/.dotfiles/zsh/zoxide.zsh
+source ~/.dotfiles/zsh/rex.zsh
 
 source ~/.dotfiles/iterm/shell_integration.zsh
 source ~/.dotfiles/git/aliases.zsh

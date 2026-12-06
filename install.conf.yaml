@@ -40,6 +40,7 @@
     ~/.config/nvim:     nvim
     ~/.ssh/rc:          ssh/rc
     ~/.ssh/config:      ssh/config
+    ~/.local/bin/rex-open: bin/rex-open
 
 - shell:
   -
