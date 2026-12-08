@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# git-workstream: one git worktree per work stream.
+#
+#   git-workstream add NAME     create (or reuse) the worktree for NAME and
+#                               print its path on stdout
+#   git-workstream remove       remove the worktree the current directory is in
+#                               and print the main worktree's path on stdout
+#   git-workstream root         print the main worktree's path
+#   git-workstream list         list the repository's worktrees
+#
+# Where the worktree goes depends on where the repository is:
+#   - under ~/workspace/<context>/, it is
+#     ~/workspace/<context>/.worktrees/<repo>/<name>, so direnv still finds
+#     the context's .envrc from inside the worktree
+#   - anywhere else, it is ~/worktrees/<repo>/<name>
+# WORKSTREAM_WORKSPACE replaces ~/workspace. WORKSTREAM_ROOT, when set, wins
+# over both rules: the worktree is then $WORKSTREAM_ROOT/<repo>/<name>.
+#
+# The worktree is on a branch called NAME:
+#   - an existing local branch NAME is checked out as is
+#   - otherwise origin/NAME is tracked if it exists
+#   - otherwise NAME is created from origin's default branch, freshly fetched
+#     (from HEAD when the repository has no origin remote)
+#
+# stdout carries only the path, so callers can capture it; everything git says
+# goes to stderr. Nothing is forced and no error is hidden: a failing git
+# command fails this script with git's own message. `remove` never deletes the
+# branch, and git refuses to remove a worktree with uncommitted changes.
+
+set -euo pipefail
+
+die() {
+  printf 'git-workstream: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  sed -n '2,9s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" >&2
+  exit 2
+}
+
+# The main worktree is always the first entry git lists.
+main_worktree() {
+  local line
+  line=$(git worktree list --porcelain | head -n 1)
+  [[ "$line" == "worktree "* ]] || die "cannot find the main worktree"
+  printf '%s\n' "${line#worktree }"
+}
+
+# Whether directory $1 is a worktree of the repository we are in. Compares the
+# shared git directories, so symlinked paths (/tmp, /private/tmp) still match.
+is_worktree_of_this_repo() {
+  local ours theirs
+  ours=$(cd "$(git rev-parse --git-common-dir)" && pwd -P)
+  theirs=$(git -C "$1" rev-parse --git-common-dir 2>/dev/null) || return 1
+  theirs=$(cd "$1" && cd "$theirs" && pwd -P)
+  [[ "$ours" == "$theirs" && "$(git -C "$1" rev-parse --show-toplevel)" -ef "$1" ]]
+}
+
+# The directory that holds the worktrees of the repository at $1.
+worktree_root() {
+  local main=$1 workspace rest context
+
+  if [[ -n "${WORKSTREAM_ROOT:-}" ]]; then
+    printf '%s\n' "$WORKSTREAM_ROOT"
+    return
+  fi
+
+  # git reports the main worktree with symlinks resolved, so resolve the
+  # workspace the same way before comparing.
+  workspace=${WORKSTREAM_WORKSPACE:-$HOME/workspace}
+  if [[ -d "$workspace" ]]; then
+    workspace=$(cd "$workspace" && pwd -P)
+    main=$(cd "$main" && pwd -P)
+    if [[ "$main" == "$workspace"/*/* ]]; then
+      rest=${main#"$workspace"/}
+      context=${rest%%/*}
+      printf '%s\n' "$workspace/$context/.worktrees"
+      return
+    fi
+  fi
+
+  printf '%s\n' "$HOME/worktrees"
+}
+
+cmd_add() {
+  [[ $# -eq 1 ]] || usage
+  local name=$1
+
+  # Rex types the name into a shell, so keep it to characters that need no quoting.
+  [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] ||
+    die "invalid name '$name': use letters, digits, '.', '_', '-' and '/'"
+  git check-ref-format --branch "$name" >/dev/null ||
+    die "'$name' is not a valid branch name"
+
+  local main repo dest
+  main=$(main_worktree)
+  repo=$(basename "$main")
+  dest="$(worktree_root "$main")/$repo/$name"
+
+  if [[ -e "$dest" ]]; then
+    is_worktree_of_this_repo "$dest" ||
+      die "$dest exists but is not a worktree of $main"
+    printf '%s\n' "$dest"
+    return
+  fi
+
+  if git show-ref --verify --quiet "refs/heads/$name"; then
+    git worktree add "$dest" "$name" >&2
+  elif git remote get-url origin >/dev/null 2>&1; then
+    git fetch origin >&2
+    if git show-ref --verify --quiet "refs/remotes/origin/$name"; then
+      git worktree add --track -b "$name" "$dest" "origin/$name" >&2
+    else
+      local base
+      base=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD) ||
+        die "origin has no default branch recorded; run: git remote set-head origin --auto"
+      git worktree add --no-track -b "$name" "$dest" "$base" >&2
+    fi
+  else
+    git worktree add -b "$name" "$dest" HEAD >&2
+  fi
+
+  printf '%s\n' "$dest"
+}
+
+cmd_remove() {
+  [[ $# -eq 0 ]] || usage
+  local top main
+  top=$(git rev-parse --show-toplevel)
+  main=$(main_worktree)
+  [[ "$top" != "$main" ]] ||
+    die "$top is the main worktree, not a work stream"
+
+  git -C "$main" worktree remove "$top" >&2
+  printf '%s\n' "$main"
+}
+
+[[ $# -ge 1 ]] || usage
+cmd=$1
+shift
+case "$cmd" in
+  add) cmd_add "$@" ;;
+  remove) cmd_remove "$@" ;;
+  root) [[ $# -eq 0 ]] || usage; main_worktree ;;
+  list) [[ $# -eq 0 ]] || usage; git worktree list ;;
+  *) usage ;;
+esac
