@@ -41,11 +41,13 @@ local workstream = {
   -- Goes in front of every issue branch: ems/INF-1234-fix-login.
   prefix = "ems",
 
-  -- The command that prints a Linear API key, such as
-  --   { "op", "read", "op://Private/Linear API key/credential" }
-  -- While this is nil, Linear issues are not listed or looked up, and a typed
-  -- ID such as INF-1234 becomes ems/INF-1234 with no title.
-  linear_key_command = nil,
+  -- The command that prints a Linear API key. This one reads the macOS login
+  -- keychain, which stays unlocked while you are logged in, so it also works
+  -- when the action is run from another device. Store the key once with:
+  --   security add-generic-password -s linear-api-key -a "$USER" -w
+  -- Set this to nil to turn Linear off: issues are then not listed or looked
+  -- up, and a typed ID such as INF-1234 becomes ems/INF-1234 with no title.
+  linear_key_command = { "security", "find-generic-password", "-s", "linear-api-key", "-w" },
 
   -- The longest title slug, in characters.
   slug_length = 40,
@@ -56,6 +58,23 @@ local workstream = {
 local exec_path = (os.getenv("PATH") or "/usr/bin:/bin") ..
   ":/opt/homebrew/bin:/usr/local/bin"
 
+-- The full path of a program found in exec_path, or the name unchanged when
+-- it has a slash or is not found (rex.exec then reports that it is missing).
+-- Rex looks a bare name up in its own PATH, not in the PATH given to the
+-- command, so the lookup has to happen here.
+local function find_program(name)
+  if name:find("/", 1, true) then return name end
+  for dir in exec_path:gmatch("[^:]+") do
+    local candidate = dir .. "/" .. name
+    local file = io.open(candidate, "r")
+    if file ~= nil then
+      file:close()
+      return candidate
+    end
+  end
+  return name
+end
+
 -- Runs a command and returns its output without the final newline, or nil
 -- and a message that says what failed.
 local function run(argv, opts)
@@ -63,6 +82,7 @@ local function run(argv, opts)
   opts.env = opts.env or {}
   opts.env.PATH = exec_path
   opts.timeout = opts.timeout or 20
+  argv = { find_program(argv[1]), unpack(argv, 2) }
   local r, err = rex.exec(argv, opts)
   if r == nil then return nil, argv[1] .. ": " .. err end
   if r.timed_out then
@@ -212,8 +232,98 @@ local function expand_name(ctx, dir, text)
   return text
 end
 
+-- The git repositories under ~/workspace, as picker rows whose id is the
+-- repository's path.
+local function workspace_repositories()
+  local workspace = (os.getenv("HOME") or "") .. "/workspace"
+  local out, err = run({
+    "find", workspace, "-maxdepth", "4", "-name", ".git",
+    "-not", "-path", "*/.worktrees/*",
+  })
+  if out == nil then return nil, err end
+  local repos = {}
+  for line in out:gmatch("[^\n]+") do
+    local dir = line:gsub("/%.git$", "")
+    repos[#repos + 1] = {
+      id       = dir,
+      title    = dir:sub(#workspace + 2),
+      subtitle = dir,
+      icon     = "folder",
+    }
+  end
+  table.sort(repos, function(a, b) return a.title < b.title end)
+  return repos
+end
+
+-- Asks which repository under ~/workspace a work stream is for; a path can
+-- be typed instead. Returns nil when the person cancelled.
+local function pick_repository(title)
+  local repos, err = workspace_repositories()
+  if repos == nil then error("listing repositories: " .. err, 0) end
+
+  local answer, why, detail = rex.ui.pick{
+    title       = title,
+    placeholder = "Filter repositories, or type a path",
+    items       = repos,
+    allow_other = true,
+  }
+  if answer == nil then
+    if why == "cancelled" then return nil end
+    error("no repository: " .. why .. " " .. (detail or ""), 0)
+  end
+  if type(answer) == "table" then
+    local path = answer.text:gsub("^%s+", ""):gsub("%s+$", "")
+    path = path:gsub("^~", os.getenv("HOME") or "~")
+    return path
+  end
+  return answer
+end
+
+-- The clone under ~/workspace whose origin is the GitHub repository
+-- "owner/name". Clones named like the repository are checked first.
+local function find_clone(name_with_owner)
+  local repos, err = workspace_repositories()
+  if repos == nil then error("listing repositories: " .. err, 0) end
+
+  local wanted = name_with_owner:lower()
+  local short = wanted:match("[^/]+$")
+  table.sort(repos, function(a, b)
+    local a_named = a.id:lower():match("[^/]+$") == short
+    local b_named = b.id:lower():match("[^/]+$") == short
+    if a_named ~= b_named then return a_named end
+    return a.title < b.title
+  end)
+
+  for _, repo in ipairs(repos) do
+    -- A clone with no origin is not the one; that is not a failure.
+    local url = run({ "git", "-C", repo.id, "remote", "get-url", "origin" })
+    if url ~= nil and url:find("github.com", 1, true) then
+      local path = url:lower():gsub("%.git$", ""):match("([^/:]+/[^/:]+)$")
+      if path == wanted then return repo.id end
+    end
+  end
+  error("no clone of " .. name_with_owner .. " under ~/workspace", 0)
+end
+
+-- The open GitHub issues assigned to you in every repository.
+local function github_all_issues()
+  local out, err = run({
+    "gh", "search", "issues", "--assignee", "@me", "--state", "open",
+    "--limit", "50", "--json", "number,title,repository",
+  })
+  if out == nil then return nil, "GitHub: " .. err end
+  local issues
+  issues, err = rex.json.decode(out)
+  if issues == nil then return nil, "GitHub: unreadable reply: " .. err end
+  return issues
+end
+
 -- The rows of the issue picker. A tracker that could not be read becomes a
 -- row that shows why, so the others, and typing a name, still work.
+--
+-- With a repository (dir), GitHub issues are that repository's. Without one,
+-- they are from every repository, and each row's id carries the repository
+-- so its clone can be found: "github:owner/name:branch-name".
 local function issue_items(ctx, dir)
   local items = {}
 
@@ -243,7 +353,24 @@ local function issue_items(ctx, dir)
     end
   end
 
-  if github_available(ctx, dir) then
+  if dir == nil then
+    local issues, err = github_all_issues()
+    if issues == nil then
+      add_failure("GitHub", err)
+    else
+      for _, issue in ipairs(issues) do
+        local id = tostring(issue.number)
+        local repo = issue.repository.nameWithOwner
+        items[#items + 1] = {
+          id       = "github:" .. repo .. ":" .. issue_name(id, issue.title),
+          title    = "#" .. id .. "  " .. issue.title,
+          subtitle = issue_name(id, issue.title),
+          detail   = repo,
+          icon     = "tag",
+        }
+      end
+    end
+  elseif github_available(ctx, dir) then
     local issues, err = github_issues(dir)
     if issues == nil then
       add_failure("GitHub", err)
@@ -264,9 +391,13 @@ local function issue_items(ctx, dir)
   return items
 end
 
--- Asks which work stream to open: an issue from the picker, or a typed name.
--- Returns nil when the person cancelled.
-local function ask_name(ctx, dir)
+-- Asks which work stream to open and returns its name and repository
+-- directory, or nil when the person cancelled.
+--
+-- The issue comes first. With a terminal focused, dir is its directory and
+-- nothing more is asked. Without one, a GitHub issue brings its own
+-- repository, and anything else is followed by the repository picker.
+local function ask_workstream(ctx, dir)
   local items = issue_items(ctx, dir)
 
   local answer, why, detail
@@ -274,8 +405,9 @@ local function ask_name(ctx, dir)
     answer, why, detail = rex.ui.input{
       title       = "New work stream",
       placeholder = "branch name, INF-1234 or #12",
-      confirm     = "Create worktree and session",
+      confirm     = "Continue",
     }
+    if answer ~= nil then answer = { text = answer } end
   else
     answer, why, detail = rex.ui.pick{
       title       = "New work stream",
@@ -284,16 +416,32 @@ local function ask_name(ctx, dir)
       allow_other = true,
     }
   end
-
   if answer == nil then
     if why == "cancelled" then return nil end
     error("no work stream name: " .. why .. " " .. (detail or ""), 0)
   end
 
-  if type(answer) == "table" then return expand_name(ctx, dir, answer.text) end
-  if answer:sub(1, 6) == "error:" then error(answer:sub(7), 0) end
-  if answer:sub(1, 5) == "name:" then return answer:sub(6) end
-  return expand_name(ctx, dir, answer)
+  if type(answer) == "string" then
+    if answer:sub(1, 6) == "error:" then error(answer:sub(7), 0) end
+
+    local repo, name = answer:match("^github:([^:]+):(.+)$")
+    if repo ~= nil then return name, find_clone(repo) end
+
+    name = answer:match("^name:(.+)$")
+    if name == nil then error("unexpected picker answer: " .. answer, 0) end
+    if dir == nil then
+      dir = pick_repository("Repository for " .. name)
+      if dir == nil then return nil end
+    end
+    return name, dir
+  end
+
+  -- Typed text. "#12" is looked up in the repository, so that comes first.
+  if dir == nil then
+    dir = pick_repository("Repository for " .. answer.text)
+    if dir == nil then return nil end
+  end
+  return expand_name(ctx, dir, answer.text), dir
 end
 
 rex.action{
@@ -303,13 +451,26 @@ rex.action{
   keywords    = "worktree claude branch issue linear github",
   args        = { name = "string?", dry_run = "boolean?" },
   run         = function(ctx, args)
-    local dir = focused_dir(ctx)
+    -- The repository is the focused terminal's directory. With no terminal
+    -- focused, such as on the iOS session list, it is asked for or inferred
+    -- from the issue. The repositories are listed on the machine running this
+    -- file, so that only works when the new session will be on it too.
+    local dir
+    if ctx.block_id ~= nil then
+      dir = focused_dir(ctx)
+    elseif ctx.server ~= nil then
+      error("run this from a terminal inside the repository", 0)
+    end
 
     local name
     if args.name ~= nil then
+      if dir == nil then
+        dir = pick_repository("Repository for " .. args.name)
+        if dir == nil then return end
+      end
       name = expand_name(ctx, dir, args.name)
     else
-      name = ask_name(ctx, dir)
+      name, dir = ask_workstream(ctx, dir)
       if name == nil then return end
     end
 
@@ -321,7 +482,7 @@ rex.action{
     end
 
     -- dry_run reports the name an issue would get without creating anything.
-    if args.dry_run then return { name = name } end
+    if args.dry_run then return { name = name, dir = dir } end
 
     -- `workstream -l` relabels the session "<repo>/<name>" once git has
     -- found the repository.
