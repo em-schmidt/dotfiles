@@ -168,26 +168,14 @@ local function linear_issue(id)
   return data.issue
 end
 
--- GitHub issues come from `gh`, run in the repository's directory. Lua runs
--- on the machine showing the palette, so that only works when the session is
--- on that machine too, and only for a repository whose origin is on GitHub.
+-- Whether issue "#12" can be looked up with `gh` in the repository at dir.
+-- Lua runs on the machine showing the palette, so that only works when the
+-- session is on that machine too, and only for a repository whose origin is
+-- on GitHub.
 local function github_available(ctx, dir)
   if ctx.server ~= nil then return false end
   local url = run({ "git", "-C", dir, "remote", "get-url", "origin" })
   return url ~= nil and url:find("github.com", 1, true) ~= nil
-end
-
--- The open GitHub issues assigned to you in the repository at dir.
-local function github_issues(dir)
-  local out, err = run({
-    "gh", "issue", "list", "--assignee", "@me", "--state", "open",
-    "--limit", "50", "--json", "number,title",
-  }, { cwd = dir })
-  if out == nil then return nil, "GitHub: " .. err end
-  local issues
-  issues, err = rex.json.decode(out)
-  if issues == nil then return nil, "GitHub: unreadable reply: " .. err end
-  return issues
 end
 
 local function github_issue(dir, number)
@@ -201,24 +189,31 @@ local function github_issue(dir, number)
   return issue
 end
 
+-- The Linear issue ID in what a person typed, such as INF-1234, or nil when
+-- it is not one.
+local function linear_id(text)
+  local team, number = text:match("^%s*(%a%w*)%-(%d+)%s*$")
+  if team == nil then return nil end
+  return team:upper() .. "-" .. number
+end
+
 -- Turns what a person typed into a work stream name:
 --   INF-1234  a Linear issue: ems/INF-1234-<title>, or ems/INF-1234 when no
 --             Linear key is configured
---   #12       a GitHub issue of this repository: ems/12-<title>
+--   #12       a GitHub issue of the repository at dir: ems/12-<title>
 --   anything else is used as typed
 local function expand_name(ctx, dir, text)
   text = text:gsub("^%s+", ""):gsub("%s+$", "")
 
-  local team, number = text:match("^(%a%w*)%-(%d+)$")
-  if team ~= nil then
-    local id = team:upper() .. "-" .. number
+  local id = linear_id(text)
+  if id ~= nil then
     if workstream.linear_key_command == nil then return issue_name(id) end
     local issue, err = linear_issue(id)
     if issue == nil then error(err, 0) end
     return issue_name(issue.identifier, issue.title)
   end
 
-  number = text:match("^#(%d+)$")
+  local number = text:match("^#(%d+)$")
   if number ~= nil then
     if not github_available(ctx, dir) then
       error(text .. " needs a session on this machine, in a repository " ..
@@ -321,10 +316,12 @@ end
 -- The rows of the issue picker. A tracker that could not be read becomes a
 -- row that shows why, so the others, and typing a name, still work.
 --
--- With a repository (dir), GitHub issues are that repository's. Without one,
--- they are from every repository, and each row's id carries the repository
--- so its clone can be found: "github:owner/name:branch-name".
-local function issue_items(ctx, dir)
+-- A Linear row's id is "linear:branch-name". GitHub issues are the ones
+-- assigned to you in every repository, and each row's id carries the
+-- repository so its clone can be found: "github:owner/name:branch-name".
+-- They are left out when the session is on another host, because the clones
+-- can only be found on this machine.
+local function issue_items(ctx)
   local items = {}
 
   local function add_failure(source, err)
@@ -343,7 +340,7 @@ local function issue_items(ctx, dir)
     else
       for _, issue in ipairs(issues) do
         items[#items + 1] = {
-          id       = "name:" .. issue_name(issue.identifier, issue.title),
+          id       = "linear:" .. issue_name(issue.identifier, issue.title),
           title    = issue.identifier .. "  " .. issue.title,
           subtitle = issue_name(issue.identifier, issue.title),
           detail   = issue.state and issue.state.name or nil,
@@ -353,7 +350,7 @@ local function issue_items(ctx, dir)
     end
   end
 
-  if dir == nil then
+  if ctx.server == nil then
     local issues, err = github_all_issues()
     if issues == nil then
       add_failure("GitHub", err)
@@ -370,35 +367,48 @@ local function issue_items(ctx, dir)
         }
       end
     end
-  elseif github_available(ctx, dir) then
-    local issues, err = github_issues(dir)
-    if issues == nil then
-      add_failure("GitHub", err)
-    else
-      for _, issue in ipairs(issues) do
-        local id = tostring(issue.number)
-        items[#items + 1] = {
-          id       = "name:" .. issue_name(id, issue.title),
-          title    = "#" .. id .. "  " .. issue.title,
-          subtitle = issue_name(id, issue.title),
-          detail   = "GitHub",
-          icon     = "tag",
-        }
-      end
-    end
   end
 
   return items
 end
 
+-- Whether dir, a directory on this machine, is inside a git work tree. Any
+-- git failure other than "not a git repository" is an error, not a no.
+local function in_repository(dir)
+  -- LC_ALL=C keeps git's message in English so it can be recognised.
+  local out, err = run(
+    { "git", "-C", dir, "rev-parse", "--show-toplevel" },
+    { env = { LC_ALL = "C" } })
+  if out ~= nil then return true end
+  if err:find("not a git repository", 1, true) then return false end
+  error(err, 0)
+end
+
+-- The work stream name and repository directory for typed text, or nil when
+-- the person cancelled the repository picker.
+--
+-- A Linear issue says nothing about its repository, so the repository is
+-- always asked for. Anything else uses dir, the focused terminal's
+-- repository, and asks only when there is none. The picker lists this
+-- machine's repositories, so a session on another host keeps its terminal's
+-- directory; there dir is never nil.
+local function typed_workstream(ctx, dir, text)
+  if dir == nil or (ctx.server == nil and linear_id(text) ~= nil) then
+    dir = pick_repository("Repository for " .. text)
+    if dir == nil then return nil end
+  end
+  return expand_name(ctx, dir, text), dir
+end
+
 -- Asks which work stream to open and returns its name and repository
 -- directory, or nil when the person cancelled.
 --
--- The issue comes first. With a terminal focused, dir is its directory and
--- nothing more is asked. Without one, a GitHub issue brings its own
--- repository, and anything else is followed by the repository picker.
+-- The issue comes first. A GitHub issue is opened in the clone of its own
+-- repository under ~/workspace, whatever terminal is focused. A Linear issue
+-- is followed by the repository picker. Typed text is handled by
+-- typed_workstream. dir is the focused terminal's repository, or nil.
 local function ask_workstream(ctx, dir)
-  local items = issue_items(ctx, dir)
+  local items = issue_items(ctx)
 
   local answer, why, detail
   if #items == 0 then
@@ -421,58 +431,56 @@ local function ask_workstream(ctx, dir)
     error("no work stream name: " .. why .. " " .. (detail or ""), 0)
   end
 
-  if type(answer) == "string" then
-    if answer:sub(1, 6) == "error:" then error(answer:sub(7), 0) end
-
-    local repo, name = answer:match("^github:([^:]+):(.+)$")
-    if repo ~= nil then return name, find_clone(repo) end
-
-    name = answer:match("^name:(.+)$")
-    if name == nil then error("unexpected picker answer: " .. answer, 0) end
-    if dir == nil then
-      dir = pick_repository("Repository for " .. name)
-      if dir == nil then return nil end
-    end
-    return name, dir
+  if type(answer) ~= "string" then
+    return typed_workstream(ctx, dir, answer.text)
   end
 
-  -- Typed text. "#12" is looked up in the repository, so that comes first.
-  if dir == nil then
-    dir = pick_repository("Repository for " .. answer.text)
+  if answer:sub(1, 6) == "error:" then error(answer:sub(7), 0) end
+
+  local repo, name = answer:match("^github:([^:]+):(.+)$")
+  if repo ~= nil then return name, find_clone(repo) end
+
+  name = answer:match("^linear:(.+)$")
+  if name == nil then error("unexpected picker answer: " .. answer, 0) end
+  if ctx.server == nil then
+    dir = pick_repository("Repository for " .. name)
     if dir == nil then return nil end
   end
-  return expand_name(ctx, dir, answer.text), dir
+  return name, dir
 end
 
 rex.action{
   name        = "workstream_new",
   title       = "Workstream: New Session…",
-  description = "Open a session in a git worktree of the focused terminal's repository and start Claude Code there. Name it after a Linear or GitHub issue, or type a branch name.",
+  description = "Open a session in a git worktree and start Claude Code there. Pick a GitHub issue to use the clone of its repository, a Linear issue and then a repository, or type a branch name for the focused terminal's repository.",
   keywords    = "worktree claude branch issue linear github",
   args        = { name = "string?", dry_run = "boolean?" },
   run         = function(ctx, args)
-    -- The repository is the focused terminal's directory. With no terminal
-    -- focused, such as on the iOS session list, it is asked for or inferred
-    -- from the issue. The repositories are listed on the machine running this
-    -- file, so that only works when the new session will be on it too.
+    -- dir is the focused terminal's directory when that is inside a
+    -- repository, and nil otherwise, such as on the iOS session list. It is
+    -- only used for a typed branch name or "#12": a GitHub issue from the
+    -- list goes to the clone of its repository, and for a Linear issue, or
+    -- when dir is nil, the repository is asked for.
+    --
+    -- The directory is checked, and the repositories are listed, on the
+    -- machine running this file, so that only works when the new session
+    -- will be on it too. A terminal on another host is taken at its word and
+    -- nothing is asked.
     local dir
     if ctx.block_id ~= nil then
       dir = focused_dir(ctx)
+      if ctx.server == nil and not in_repository(dir) then dir = nil end
     elseif ctx.server ~= nil then
       error("run this from a terminal inside the repository", 0)
     end
 
     local name
     if args.name ~= nil then
-      if dir == nil then
-        dir = pick_repository("Repository for " .. args.name)
-        if dir == nil then return end
-      end
-      name = expand_name(ctx, dir, args.name)
+      name, dir = typed_workstream(ctx, dir, args.name)
     else
       name, dir = ask_workstream(ctx, dir)
-      if name == nil then return end
     end
+    if name == nil then return end
 
     -- The name is typed into a shell, so only accept what needs no quoting.
     -- git-workstream checks it again, as a branch name.
