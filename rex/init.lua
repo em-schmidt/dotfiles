@@ -274,42 +274,82 @@ local function pick_repository(title)
   return answer
 end
 
--- The clone under ~/workspace whose origin is the GitHub repository
--- "owner/name". Clones named like the repository are checked first.
-local function find_clone(name_with_owner)
-  local repos, err = workspace_repositories()
-  if repos == nil then error("listing repositories: " .. err, 0) end
-
-  local wanted = name_with_owner:lower()
-  local short = wanted:match("[^/]+$")
-  table.sort(repos, function(a, b)
-    local a_named = a.id:lower():match("[^/]+$") == short
-    local b_named = b.id:lower():match("[^/]+$") == short
-    if a_named ~= b_named then return a_named end
-    return a.title < b.title
-  end)
-
-  for _, repo in ipairs(repos) do
-    -- A clone with no origin is not the one; that is not a failure.
-    local url = run({ "git", "-C", repo.id, "remote", "get-url", "origin" })
-    if url ~= nil and url:find("github.com", 1, true) then
-      local path = url:lower():gsub("%.git$", ""):match("([^/:]+/[^/:]+)$")
-      if path == wanted then return repo.id end
-    end
-  end
-  error("no clone of " .. name_with_owner .. " under ~/workspace", 0)
+-- Runs `gh api` and returns the decoded JSON reply.
+local function github_api(...)
+  local out, err = run({ "gh", "api", ... })
+  if out == nil then return nil, "GitHub: " .. err end
+  local reply
+  reply, err = rex.json.decode(out)
+  if reply == nil then return nil, "GitHub: unreadable reply: " .. err end
+  return reply
 end
 
--- The open GitHub issues assigned to you in every repository.
+-- The open GitHub issues that are yours to work on, each as
+-- { number, title, repository = { nameWithOwner } }:
+--   - assigned to you, in any repository
+--   - written by you, in any repository
+--   - in a repository you own, whoever wrote them and assigned or not
+--
+-- None of this uses GitHub's search, whose index can be minutes behind, so a
+-- new issue or a new assignment shows at once. The limits are 100 assigned
+-- issues, 50 written by you, and 20 for each of the 100 repositories you
+-- pushed to most recently.
 local function github_all_issues()
-  local out, err = run({
-    "gh", "search", "issues", "--assignee", "@me", "--state", "open",
-    "--limit", "50", "--json", "number,title,repository",
-  })
-  if out == nil then return nil, "GitHub: " .. err end
-  local issues
-  issues, err = rex.json.decode(out)
-  if issues == nil then return nil, "GitHub: unreadable reply: " .. err end
+  -- The REST list also returns pull requests, marked with a pull_request key.
+  local assigned, err = github_api(
+    "/issues?filter=assigned&state=open&per_page=100")
+  if assigned == nil then return nil, err end
+
+  local reply
+  reply, err = github_api("graphql", "-f", "query=" .. [[
+    query {
+      viewer {
+        issues(first: 50, states: OPEN,
+               orderBy: { field: UPDATED_AT, direction: DESC }) {
+          nodes { number title repository { nameWithOwner } }
+        }
+        repositories(first: 100, ownerAffiliations: OWNER,
+                     orderBy: { field: PUSHED_AT, direction: DESC }) {
+          nodes {
+            issues(first: 20, states: OPEN,
+                   orderBy: { field: UPDATED_AT, direction: DESC }) {
+              nodes { number title repository { nameWithOwner } }
+            }
+          }
+        }
+      }
+    }
+  ]])
+  if reply == nil then return nil, err end
+  if reply.data == nil or reply.data.viewer == nil then
+    return nil, "GitHub: reply has no viewer"
+  end
+  local viewer = reply.data.viewer
+
+  -- An issue can be in more than one of the lists; keep its first mention.
+  local issues, seen = {}, {}
+  local function add(number, title, repo)
+    local key = repo .. "#" .. number
+    if seen[key] then return end
+    seen[key] = true
+    issues[#issues + 1] = {
+      number = number, title = title, repository = { nameWithOwner = repo },
+    }
+  end
+
+  for _, issue in ipairs(assigned) do
+    if issue.pull_request == nil then
+      add(issue.number, issue.title, issue.repository.full_name)
+    end
+  end
+  for _, issue in ipairs(viewer.issues.nodes) do
+    add(issue.number, issue.title, issue.repository.nameWithOwner)
+  end
+  for _, repo in ipairs(viewer.repositories.nodes) do
+    for _, issue in ipairs(repo.issues.nodes) do
+      add(issue.number, issue.title, issue.repository.nameWithOwner)
+    end
+  end
   return issues
 end
 
@@ -317,11 +357,10 @@ end
 -- row that shows why, so the others, and typing a name, still work.
 --
 -- A Linear row's id is "linear:branch-name". GitHub issues are the ones
--- assigned to you in every repository, and each row's id carries the
--- repository so its clone can be found: "github:owner/name:branch-name".
--- They are left out when the session is on another host, because the clones
--- can only be found on this machine.
-local function issue_items(ctx)
+-- github_all_issues finds, and each row's id carries the repository so its
+-- clone can be found: "github:owner/name:branch-name". The list is the same
+-- from any machine, so it is also shown for a session on another host.
+local function issue_items()
   local items = {}
 
   local function add_failure(source, err)
@@ -350,22 +389,20 @@ local function issue_items(ctx)
     end
   end
 
-  if ctx.server == nil then
-    local issues, err = github_all_issues()
-    if issues == nil then
-      add_failure("GitHub", err)
-    else
-      for _, issue in ipairs(issues) do
-        local id = tostring(issue.number)
-        local repo = issue.repository.nameWithOwner
-        items[#items + 1] = {
-          id       = "github:" .. repo .. ":" .. issue_name(id, issue.title),
-          title    = "#" .. id .. "  " .. issue.title,
-          subtitle = issue_name(id, issue.title),
-          detail   = repo,
-          icon     = "tag",
-        }
-      end
+  local issues, err = github_all_issues()
+  if issues == nil then
+    add_failure("GitHub", err)
+  else
+    for _, issue in ipairs(issues) do
+      local id = tostring(issue.number)
+      local repo = issue.repository.nameWithOwner
+      items[#items + 1] = {
+        id       = "github:" .. repo .. ":" .. issue_name(id, issue.title),
+        title    = "#" .. id .. "  " .. issue.title,
+        subtitle = issue_name(id, issue.title),
+        detail   = repo,
+        icon     = "tag",
+      }
     end
   end
 
@@ -384,15 +421,25 @@ local function in_repository(dir)
   error(err, 0)
 end
 
+-- Fails when there is no directory to start from and none can be asked for:
+-- the repository picker lists this machine's repositories, which are not the
+-- ones a session on another host would use.
+local function need_local_picker(ctx)
+  if ctx.server ~= nil then
+    error("run this from a terminal inside the repository, " ..
+      "or pick a GitHub issue", 0)
+  end
+end
+
 -- The work stream name and repository directory for typed text, or nil when
 -- the person cancelled the repository picker.
 --
 -- A Linear issue says nothing about its repository, so the repository is
 -- always asked for. Anything else uses dir, the focused terminal's
--- repository, and asks only when there is none. The picker lists this
--- machine's repositories, so a session on another host keeps its terminal's
--- directory; there dir is never nil.
+-- repository, and asks only when there is none. A session on another host
+-- cannot be asked (see need_local_picker) and keeps its terminal's directory.
 local function typed_workstream(ctx, dir, text)
+  if dir == nil then need_local_picker(ctx) end
   if dir == nil or (ctx.server == nil and linear_id(text) ~= nil) then
     dir = pick_repository("Repository for " .. text)
     if dir == nil then return nil end
@@ -400,15 +447,17 @@ local function typed_workstream(ctx, dir, text)
   return expand_name(ctx, dir, text), dir
 end
 
--- Asks which work stream to open and returns its name and repository
--- directory, or nil when the person cancelled.
+-- Asks which work stream to open. Returns nil when the person cancelled, and
+-- otherwise the name followed by where its repository is: a directory, or
+-- for a GitHub issue nil and the repository as "owner/name".
 --
 -- The issue comes first. A GitHub issue is opened in the clone of its own
--- repository under ~/workspace, whatever terminal is focused. A Linear issue
--- is followed by the repository picker. Typed text is handled by
+-- repository, whatever terminal is focused; the `workstream` shell function
+-- finds the clone, on the machine that owns the session. A Linear issue is
+-- followed by the repository picker. Typed text is handled by
 -- typed_workstream. dir is the focused terminal's repository, or nil.
 local function ask_workstream(ctx, dir)
-  local items = issue_items(ctx)
+  local items = issue_items()
 
   local answer, why, detail
   if #items == 0 then
@@ -438,10 +487,11 @@ local function ask_workstream(ctx, dir)
   if answer:sub(1, 6) == "error:" then error(answer:sub(7), 0) end
 
   local repo, name = answer:match("^github:([^:]+):(.+)$")
-  if repo ~= nil then return name, find_clone(repo) end
+  if repo ~= nil then return name, nil, repo end
 
   name = answer:match("^linear:(.+)$")
   if name == nil then error("unexpected picker answer: " .. answer, 0) end
+  if dir == nil then need_local_picker(ctx) end
   if ctx.server == nil then
     dir = pick_repository("Repository for " .. name)
     if dir == nil then return nil end
@@ -465,32 +515,41 @@ rex.action{
     -- The directory is checked, and the repositories are listed, on the
     -- machine running this file, so that only works when the new session
     -- will be on it too. A terminal on another host is taken at its word and
-    -- nothing is asked.
+    -- nothing is asked. A GitHub issue works on any host, because its clone
+    -- is found by the shell of the new session.
     local dir
     if ctx.block_id ~= nil then
       dir = focused_dir(ctx)
       if ctx.server == nil and not in_repository(dir) then dir = nil end
-    elseif ctx.server ~= nil then
-      error("run this from a terminal inside the repository", 0)
     end
 
-    local name
+    -- repo is set instead of dir for a GitHub issue from the list.
+    local name, repo
     if args.name ~= nil then
       name, dir = typed_workstream(ctx, dir, args.name)
     else
-      name, dir = ask_workstream(ctx, dir)
+      name, dir, repo = ask_workstream(ctx, dir)
     end
     if name == nil then return end
 
-    -- The name is typed into a shell, so only accept what needs no quoting.
-    -- git-workstream checks it again, as a branch name.
+    -- The name and the repository are typed into a shell, so only accept
+    -- what needs no quoting. git-workstream checks both again.
     if not name:match("^[%w][%w%._/-]*$") then
       error("invalid name '" .. name ..
         "': use letters, digits, '.', '_', '-' and '/'", 0)
     end
+    if repo ~= nil and not repo:match("^[%w][%w%._-]*/[%w%._-]+$") then
+      error("invalid repository '" .. repo .. "': expected owner/name", 0)
+    end
 
     -- dry_run reports the name an issue would get without creating anything.
-    if args.dry_run then return { name = name, dir = dir } end
+    if args.dry_run then return { name = name, dir = dir, repo = repo } end
+
+    -- With a repository, the shell starts in the home directory and
+    -- `workstream -r` moves to the clone.
+    local command = "workstream -l "
+    if repo ~= nil then command = command .. "-r " .. repo .. " " end
+    command = command .. name
 
     -- `workstream -l` relabels the session "<repo>/<name>" once git has
     -- found the repository.
@@ -503,7 +562,7 @@ rex.action{
             flavor  = shell,
             options = {
               cwd           = dir,
-              initial_input = "workstream -l " .. name .. "\n",
+              initial_input = command .. "\n",
             },
           },
         },
