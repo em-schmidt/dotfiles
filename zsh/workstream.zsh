@@ -46,12 +46,15 @@ workstream() {
   dir=$($_workstream_git add "$1") || return
   cd "$dir" || return
 
-  # Tell the terminal the new directory now (OSC 7). The shell would only
-  # report it at its next prompt, which is after claude exits, and until then
-  # Rex would open new panes, and run workstream_finish, in the old directory.
-  # The path is sent as is; git-workstream keeps NAME free of characters that
-  # would need percent-encoding.
-  printf '\e]7;file://%s%s\e\\' "$HOST" "$PWD"
+  # Tell the terminal the new directory now. The shell would only report it at
+  # its next prompt, which is after claude exits, and until then Rex would
+  # open new terminals, and run workstream_finish, in the old directory.
+  #
+  # It is reported the way the shell integration reports it at each prompt:
+  # OSC 1337 CurrentDir with a plain path. Rex keeps a report as it was sent,
+  # and an OSC 7 report is a file://host/path URL, which is not usable as the
+  # starting directory of a new terminal.
+  printf '\e]1337;CurrentDir=%s\a' "$PWD"
 
   if (( label_session )); then
     main=$($_workstream_git root) || return
