@@ -7,6 +7,9 @@
 #                               and print the main worktree's path on stdout
 #   git-workstream root         print the main worktree's path
 #   git-workstream list         list the repository's worktrees
+#   git-workstream clone REPO   print the path of the clone, under ~/workspace
+#                               or at ~/.dotfiles, of the GitHub repository
+#                               REPO (owner/name)
 #
 # Where the worktree goes depends on where the repository is:
 #   - under ~/workspace/<context>/, it is
@@ -35,7 +38,7 @@ die() {
 }
 
 usage() {
-  sed -n '2,9s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" >&2
+  sed -n '2,12s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" >&2
   exit 2
 }
 
@@ -136,6 +139,59 @@ cmd_remove() {
   printf '%s\n' "$main"
 }
 
+# The clone of a GitHub repository is the one whose origin is that repository.
+# All of ~/workspace (or WORKSTREAM_WORKSPACE) is searched, four levels deep,
+# leaving out the worktrees, and then ~/.dotfiles (or WORKSTREAM_DOTFILES),
+# which lives outside the workspace. When there are several clones, one in a
+# directory named like the repository wins, and after that the first found.
+cmd_clone() {
+  [[ $# -eq 1 ]] || usage
+  local repo=$1
+
+  # Rex types the repository into a shell, so keep it to characters that need
+  # no quoting.
+  [[ "$repo" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$ ]] ||
+    die "invalid repository '$repo': expected owner/name"
+
+  local workspace=${WORKSTREAM_WORKSPACE:-$HOME/workspace}
+  local dotfiles=${WORKSTREAM_DOTFILES:-$HOME/.dotfiles}
+
+  # GitHub names are case-insensitive.
+  local wanted short
+  wanted=$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')
+  short=${wanted##*/}
+
+  # A machine may have only one of the two places.
+  local found=""
+  if [[ -d "$workspace" ]]; then
+    found=$(find "$workspace" -maxdepth 4 -name .git -not -path '*/.worktrees/*' | sort)
+  fi
+  if [[ -e "$dotfiles/.git" ]]; then
+    found+=$'\n'"$dotfiles/.git"
+  fi
+
+  local gitdir dir url path fallback=""
+  while IFS= read -r gitdir; do
+    [[ -n "$gitdir" ]] || continue
+    dir=${gitdir%/.git}
+    # A clone with no origin is not the one; that is not a failure.
+    url=$(git -C "$dir" remote get-url origin 2>/dev/null) || continue
+    [[ "$url" == *github.com* ]] || continue
+    path=$(printf '%s' "${url%.git}" | tr '[:upper:]' '[:lower:]')
+    [[ "$path" =~ [/:]([^/:]+/[^/:]+)$ ]] || continue
+    [[ "${BASH_REMATCH[1]}" == "$wanted" ]] || continue
+
+    if [[ "$(basename "$dir" | tr '[:upper:]' '[:lower:]')" == "$short" ]]; then
+      printf '%s\n' "$dir"
+      return
+    fi
+    [[ -n "$fallback" ]] || fallback=$dir
+  done <<<"$found"
+
+  [[ -n "$fallback" ]] || die "no clone of $repo under $workspace or at $dotfiles"
+  printf '%s\n' "$fallback"
+}
+
 [[ $# -ge 1 ]] || usage
 cmd=$1
 shift
@@ -144,5 +200,6 @@ case "$cmd" in
   remove) cmd_remove "$@" ;;
   root) [[ $# -eq 0 ]] || usage; main_worktree ;;
   list) [[ $# -eq 0 ]] || usage; git worktree list ;;
+  clone) cmd_clone "$@" ;;
   *) usage ;;
 esac

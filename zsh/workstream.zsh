@@ -4,18 +4,42 @@
 
 _workstream_git=~/.dotfiles/bin/git-workstream
 
-# workstream [-l] NAME
+# workstream [-l] [-r OWNER/NAME] NAME
 #   Create or reuse the worktree for NAME, cd into it and start Claude Code.
 #   -l also labels the current Rex session "<repo>/<name>".
+#   -r uses the clone, under ~/workspace or at ~/.dotfiles, of the GitHub
+#      repository OWNER/NAME instead of the repository the shell is in.
 workstream() {
-  local label_session=0
-  if [[ "$1" == "-l" ]]; then
-    label_session=1
-    shift
-  fi
+  local label_session=0 repo=""
+  while [[ "$1" == -* ]]; do
+    case "$1" in
+      -l)
+        label_session=1
+        shift
+        ;;
+      -r)
+        if (( $# < 2 )); then
+          print -u2 "workstream: -r needs a repository, as OWNER/NAME"
+          return 2
+        fi
+        repo=$2
+        shift 2
+        ;;
+      *)
+        print -u2 "workstream: unknown option $1"
+        return 2
+        ;;
+    esac
+  done
   if (( $# != 1 )); then
-    print -u2 "usage: workstream [-l] NAME"
+    print -u2 "usage: workstream [-l] [-r OWNER/NAME] NAME"
     return 2
+  fi
+
+  if [[ -n "$repo" ]]; then
+    local clone
+    clone=$($_workstream_git clone "$repo") || return
+    cd "$clone" || return
   fi
 
   local dir main
