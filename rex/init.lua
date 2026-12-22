@@ -659,9 +659,26 @@ rex.action{
     local dir = focused_dir(ctx)
 
     if not args.confirm then
+      -- The picker gives the title and each line of a row one line of
+      -- about fifty characters, and cuts off what does not fit. So the
+      -- title is a fixed question, and the path is split over the row: the
+      -- worktree's name, then the directory it is in, shortened with ~.
+      local home = os.getenv("HOME") or ""
+      local shown = dir:gsub("/+$", "")
+      if home ~= "" and shown:sub(1, #home + 1) == home .. "/" then
+        shown = "~" .. shown:sub(#home + 1)
+      end
+      local parent, name = shown:match("^(.*)/([^/]+)$")
       local choice, why, detail = rex.ui.pick{
-        title = "Remove the worktree at " .. dir .. " and end this session?",
-        items = { { id = "finish", title = "Remove worktree and end session" } },
+        title = "Remove this worktree and end the session?",
+        items = {
+          {
+            id       = "finish",
+            title    = name or shown,
+            subtitle = parent and ("in " .. parent) or nil,
+            icon     = "branch",
+          },
+        },
       }
       if choice == nil then
         if why == "cancelled" then return end
