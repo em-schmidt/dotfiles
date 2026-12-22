@@ -7,3 +7,10 @@
 if [[ -n "$REX_BLOCK" && -z "$BROWSER" ]]; then
   export BROWSER=rex-open
 fi
+
+# Rex is derived from Ghostty and speaks the kitty graphics protocol, but
+# snacks.nvim only enables image rendering (mermaid diagrams, etc.) for
+# terminals it recognises by name. Tell it to treat Rex as Ghostty.
+if [[ -n "$REX_BLOCK" ]]; then
+  export SNACKS_GHOSTTY=1
+fi
