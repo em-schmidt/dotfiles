@@ -274,34 +274,77 @@ local function pick_repository(title)
   return answer
 end
 
--- Runs `gh api` and returns the decoded JSON reply.
-local function github_api(...)
-  local out, err = run({ "gh", "api", ... })
+-- The github.com accounts `gh` is logged in to, each as { login, token }, the
+-- active one first. `gh` only ever uses its active account, so an issue that
+-- another account was assigned (a personal one, say, while the work one is
+-- active) is only found by asking as each of them.
+local function github_accounts()
+  local out, err = run({ "gh", "auth", "status", "--json", "hosts" })
   if out == nil then return nil, "GitHub: " .. err end
+  local status
+  status, err = rex.json.decode(out)
+  if status == nil then return nil, "GitHub: unreadable reply: " .. err end
+  local listed = status.hosts and status.hosts["github.com"]
+  if listed == nil or #listed == 0 then
+    return nil, "GitHub: gh is not logged in to github.com"
+  end
+
+  local accounts, errors = {}, {}
+  for _, account in ipairs(listed) do
+    local token
+    if account.state ~= "success" then
+      err = tostring(account.error or account.state)
+    else
+      token, err = run({
+        "gh", "auth", "token", "--hostname", "github.com",
+        "--user", account.login,
+      })
+    end
+    if token == nil then
+      errors[#errors + 1] = "GitHub account " .. tostring(account.login) ..
+        ": " .. err
+    else
+      local entry = { login = account.login, token = token }
+      if account.active then
+        table.insert(accounts, 1, entry)
+      else
+        accounts[#accounts + 1] = entry
+      end
+    end
+  end
+  return accounts, errors
+end
+
+-- Runs `gh api` as an account from github_accounts and returns the decoded
+-- JSON reply.
+local function github_api(account, ...)
+  local out, err = run({ "gh", "api", ... },
+    { env = { GH_TOKEN = account.token } })
+  if out == nil then return nil, err end
   local reply
   reply, err = rex.json.decode(out)
-  if reply == nil then return nil, "GitHub: unreadable reply: " .. err end
+  if reply == nil then return nil, "unreadable reply: " .. err end
   return reply
 end
 
--- The open GitHub issues that are yours to work on, each as
+-- The open GitHub issues that are one account's to work on, each as
 -- { number, title, repository = { nameWithOwner } }:
---   - assigned to you, in any repository
---   - written by you, in any repository
---   - in a repository you own, whoever wrote them and assigned or not
+--   - assigned to it, in any repository, an organization's included
+--   - written by it, in any repository
+--   - in a repository it owns, whoever wrote them and assigned or not
 --
 -- None of this uses GitHub's search, whose index can be minutes behind, so a
 -- new issue or a new assignment shows at once. The limits are 100 assigned
--- issues, 50 written by you, and 20 for each of the 100 repositories you
--- pushed to most recently.
-local function github_all_issues()
+-- issues, 50 written by the account, and 20 for each of the 100 repositories
+-- it pushed to most recently.
+local function github_account_issues(account)
   -- The REST list also returns pull requests, marked with a pull_request key.
-  local assigned, err = github_api(
+  local assigned, err = github_api(account,
     "/issues?filter=assigned&state=open&per_page=100")
   if assigned == nil then return nil, err end
 
   local reply
-  reply, err = github_api("graphql", "-f", "query=" .. [[
+  reply, err = github_api(account, "graphql", "-f", "query=" .. [[
     query {
       viewer {
         issues(first: 50, states: OPEN,
@@ -322,16 +365,12 @@ local function github_all_issues()
   ]])
   if reply == nil then return nil, err end
   if reply.data == nil or reply.data.viewer == nil then
-    return nil, "GitHub: reply has no viewer"
+    return nil, "reply has no viewer"
   end
   local viewer = reply.data.viewer
 
-  -- An issue can be in more than one of the lists; keep its first mention.
-  local issues, seen = {}, {}
+  local issues = {}
   local function add(number, title, repo)
-    local key = repo .. "#" .. number
-    if seen[key] then return end
-    seen[key] = true
     issues[#issues + 1] = {
       number = number, title = title, repository = { nameWithOwner = repo },
     }
@@ -351,6 +390,33 @@ local function github_all_issues()
     end
   end
   return issues
+end
+
+-- The open GitHub issues that are yours to work on, from every account `gh`
+-- is logged in to, and a list of messages, one for each account that could
+-- not be read. Returns nil and a message when the accounts cannot be listed.
+local function github_all_issues()
+  local accounts, errors = github_accounts()
+  if accounts == nil then return nil, errors end
+
+  -- An issue can be in more than one list, and seen by more than one
+  -- account; keep its first mention.
+  local issues, seen = {}, {}
+  for _, account in ipairs(accounts) do
+    local found, err = github_account_issues(account)
+    if found == nil then
+      errors[#errors + 1] = "GitHub account " .. account.login .. ": " .. err
+    else
+      for _, issue in ipairs(found) do
+        local key = issue.repository.nameWithOwner .. "#" .. issue.number
+        if not seen[key] then
+          seen[key] = true
+          issues[#issues + 1] = issue
+        end
+      end
+    end
+  end
+  return issues, errors
 end
 
 -- The rows of the issue picker. A tracker that could not be read becomes a
@@ -389,10 +455,14 @@ local function issue_items()
     end
   end
 
-  local issues, err = github_all_issues()
+  local issues, errors = github_all_issues()
   if issues == nil then
-    add_failure("GitHub", err)
+    add_failure("GitHub", errors)
   else
+    -- An account that could not be read does not hide the others' issues.
+    for _, err in ipairs(errors) do
+      add_failure("GitHub", err)
+    end
     for _, issue in ipairs(issues) do
       local id = tostring(issue.number)
       local repo = issue.repository.nameWithOwner
