@@ -1,3 +1,4 @@
 vim.symlink/.netrwhist
 Brewfile.lock.json
 zsh/functions/_*
+mise.local.toml
