@@ -1,3 +1,7 @@
+# Let Claude Code run `brew upgrade` on its own cask in the background when a
+# new version is available, instead of only printing the upgrade command.
+export CLAUDE_CODE_PACKAGE_MANAGER_AUTO_UPDATE=1
+
 ccc() {
   CLAUDE_CONFIG_DIR=~/.claude-cb \
   claude
